@@ -4,6 +4,25 @@ Single-site facility operations dashboard and Gemini chat assistant. One Next.js
 
 **Stack:** Next.js (App Router) · Supabase (Postgres, Auth, Storage) · Tailwind + shadcn/ui · Google Gemini (tool calling + vision)
 
+**Live:** [https://kafi-utility.vercel.app](https://kafi-utility.vercel.app)
+
+**Source (twin remotes — push only your own)**
+
+| Remote | Repo | Who pushes |
+|--------|------|------------|
+| `origin` | [izoo2003/Kafi-Utility-Agent](https://github.com/izoo2003/Kafi-Utility-Agent) | `izoo2003` only |
+| `kafi-group` | [kafi-group/Kafi-Utility-Agent](https://github.com/kafi-group/Kafi-Utility-Agent) | `kafi-group` only |
+
+Vercel is connected to the **kafi-group** GitHub repo. Do **not** dual-push from one account — `izoo2003` cannot write to the org remote (403). Switch GitHub credentials when you need the other remote.
+
+```bash
+# Logged in as kafi-group (production / Vercel):
+git push kafi-group HEAD
+
+# Logged in as izoo2003 (personal mirror):
+git push origin HEAD
+```
+
 ## Features
 
 - **Dashboard CRUD** for all domains (solar supports PDF/Word/image uploads; IT and appliances support warranty card photos)

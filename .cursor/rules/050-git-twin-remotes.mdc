@@ -1,0 +1,64 @@
+---
+description: Twin GitHub remotes — each GitHub identity pushes only to its own repo (Vercel listens on kafi-group)
+alwaysApply: true
+---
+
+# Twin remotes — identity-scoped push
+
+This workspace has **two** GitHub remotes for the same Utility Agent codebase. They stay in sync as twins, but **one GitHub login must never push to both**.
+
+Vercel for this app is connected to the **kafi-group** GitHub org. The `izoo2003` account cannot (and must not) push to the org repo — that causes 403 / deploy confusion.
+
+## Remotes
+
+| Remote | Repo | Who may push |
+|---|---|---|
+| `origin` | https://github.com/izoo2003/Kafi-Utility-Agent | Personal account `izoo2003` only |
+| `kafi-group` | https://github.com/kafi-group/Kafi-Utility-Agent | Org account `kafi-group` only |
+
+Verify with `git remote -v`. Do not invent other remote names. Do not rename remotes unless the user asks.
+
+## Detect which account the CLI is using
+
+Before pushing, prefer:
+
+```bash
+gh api user --jq .login
+```
+
+or infer from a failed push message (e.g. `Permission … denied to kafi-group` when targeting `origin`).
+
+| Authenticated as | Push command | Do not |
+|---|---|---|
+| `kafi-group` | `git push kafi-group HEAD` | Do not push `origin` |
+| `izoo2003` | `git push origin HEAD` | Do not push `kafi-group` |
+| Unknown / mixed credential helper | Ask which account, or try the remote that matches Vercel (`kafi-group`) first | Never dual-push blindly |
+
+## When the user asks to push
+
+Triggers: "push", "push both", "twin push", "publish", "deploy from git".
+
+1. Commit only if they asked to commit (existing commit rules still apply).
+2. Push **only** the remote that matches the authenticated GitHub identity (table above).
+3. If they say "push both" while logged in as one identity: push the allowed remote, then tell them the other remote requires switching GitHub credentials (PAT / `gh auth login` / credential manager) — do **not** attempt a dual push that will 403.
+4. For production deploys, the remote that matters is **`kafi-group`** (Vercel). Prefer that when the CLI is on the org account.
+5. Do **not** force-push either remote unless the user explicitly requests it.
+6. After a successful push, confirm the remote `main` SHA matches local `HEAD` for the remote you pushed.
+
+## Keeping twins in sync
+
+- Same branch tip should eventually exist on both remotes.
+- Sync is done by each identity pushing their own remote (or one person switching accounts between pushes) — **not** by a single identity pushing twice.
+- If remotes diverge, report the SHAs; do not force-push to "fix" unless asked.
+
+## Deploy notes
+
+- Live app: `https://kafi-utility.vercel.app` (Vercel project wired to **kafi-group/Kafi-Utility-Agent**).
+- Do not assume a push to `origin` (izoo2003) redeployed production.
+
+## Do not
+
+- Dual-push (`origin` + `kafi-group`) from one GitHub login.
+- Push Utility Agent code to HR remotes (`Kafi-HR-Agent` / `Kafi-Admin-HR-Agent`) or the reverse.
+- Commit secrets (`.env`, `.env.local`, credentials) to either repo.
+- Tell the user to "just push both" when auth is a single blocked identity.
