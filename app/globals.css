@@ -49,6 +49,10 @@
 }
 
 :root {
+  --font-sora: "Sora", ui-sans-serif, system-ui, sans-serif;
+  --font-manrope: "Manrope", ui-sans-serif, system-ui, sans-serif;
+  --font-jetbrains: "JetBrains Mono", ui-monospace, monospace;
+
   /* Facility ops: cool slate + teal accent (not purple) */
   --background: oklch(0.985 0.01 220);
   --foreground: oklch(0.24 0.03 230);
