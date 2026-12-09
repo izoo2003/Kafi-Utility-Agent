@@ -3,12 +3,15 @@ import { NextResponse, type NextRequest } from "next/server";
 import { getPublishableKey, getSupabaseUrl } from "@/lib/supabase/keys";
 
 /**
- * Vercel returns 504 MIDDLEWARE_INVOCATION_TIMEOUT if routing middleware
- * is still running at 25s. A paused Supabase project removes its DNS
- * record, and `getUser()` then hangs on that lookup. Abort well before
- * the platform limit and continue as signed-out.
+ * Vercel Edge proxy/middleware must finish well under 25s. A paused Supabase
+ * project removes DNS; fetch abort does not always cancel DNS, so use a hard
+ * wall-clock cap and skip Auth calls when there is no session cookie.
  */
-const AUTH_FETCH_TIMEOUT_MS = 4_000;
+const AUTH_HARD_TIMEOUT_MS = 3_500;
+const AUTH_FETCH_TIMEOUT_MS = 3_000;
+
+/** Supabase SSR cookie names: sb-<ref>-auth-token and .0, .1 chunks */
+const SUPABASE_AUTH_COOKIE = /^sb-[\w-]+-auth-token(\.\d+)?$/;
 
 function fetchWithTimeout(input: RequestInfo | URL, init?: RequestInit) {
   const timeoutSignal = AbortSignal.timeout(AUTH_FETCH_TIMEOUT_MS);
@@ -17,6 +20,23 @@ function fetchWithTimeout(input: RequestInfo | URL, init?: RequestInit) {
       ? AbortSignal.any([init.signal, timeoutSignal])
       : timeoutSignal;
   return fetch(input, { ...init, signal });
+}
+
+function hasSupabaseAuthCookie(request: NextRequest) {
+  return request.cookies
+    .getAll()
+    .some((cookie) => SUPABASE_AUTH_COOKIE.test(cookie.name));
+}
+
+function clearSupabaseAuthCookies(
+  request: NextRequest,
+  response: NextResponse,
+) {
+  for (const { name } of request.cookies.getAll()) {
+    if (SUPABASE_AUTH_COOKIE.test(name)) {
+      response.cookies.set(name, "", { maxAge: 0, path: "/" });
+    }
+  }
 }
 
 function applySession(response: NextResponse, sessionResponse: NextResponse) {
@@ -30,72 +50,115 @@ function applySession(response: NextResponse, sessionResponse: NextResponse) {
   return response;
 }
 
+async function withHardTimeout<T>(
+  ms: number,
+  promise: Promise<T>,
+): Promise<T | undefined> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<undefined>((resolve) => {
+        timer = setTimeout(() => resolve(undefined), ms);
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
 export async function updateSession(request: NextRequest) {
   let supabaseResponse = NextResponse.next({ request });
   const pathname = request.nextUrl.pathname;
 
-  // Vercel Cron sends CRON_SECRET. The route checks that itself.
   if (pathname.startsWith("/api/cron")) {
     return supabaseResponse;
   }
 
   let signedIn = false;
+  let authTimedOut = false;
 
-  try {
-    const supabase = createServerClient(getSupabaseUrl(), getPublishableKey(), {
-      global: { fetch: fetchWithTimeout },
-      cookies: {
-        getAll() {
-          return request.cookies.getAll();
+  if (hasSupabaseAuthCookie(request)) {
+    try {
+      const supabase = createServerClient(
+        getSupabaseUrl(),
+        getPublishableKey(),
+        {
+          global: { fetch: fetchWithTimeout },
+          cookies: {
+            getAll() {
+              return request.cookies.getAll();
+            },
+            setAll(cookiesToSet, headers) {
+              cookiesToSet.forEach(({ name, value }) =>
+                request.cookies.set(name, value),
+              );
+              supabaseResponse = NextResponse.next({ request });
+              cookiesToSet.forEach(({ name, value, options }) =>
+                supabaseResponse.cookies.set(name, value, options),
+              );
+              Object.entries(headers).forEach(([key, value]) =>
+                supabaseResponse.headers.set(key, value),
+              );
+            },
+          },
         },
-        setAll(cookiesToSet, headers) {
-          cookiesToSet.forEach(({ name, value }) =>
-            request.cookies.set(name, value),
-          );
-          supabaseResponse = NextResponse.next({ request });
-          cookiesToSet.forEach(({ name, value, options }) =>
-            supabaseResponse.cookies.set(name, value, options),
-          );
-          Object.entries(headers).forEach(([key, value]) =>
-            supabaseResponse.headers.set(key, value),
-          );
-        },
-      },
-    });
+      );
 
-    // Verifies the JWT locally when the project uses asymmetric keys,
-    // and only calls Auth when the token must be refreshed or the
-    // project still signs with the shared secret.
-    const { data, error } = await supabase.auth.getClaims();
-    if (error) {
-      console.warn("[auth] getClaims failed:", error.message);
+      const result = await withHardTimeout(
+        AUTH_HARD_TIMEOUT_MS,
+        supabase.auth.getClaims(),
+      );
+
+      if (result === undefined) {
+        authTimedOut = true;
+        console.warn(
+          `[auth] Supabase auth exceeded ${AUTH_HARD_TIMEOUT_MS}ms — treating as signed out`,
+        );
+      } else {
+        const { data, error } = result;
+        if (error) {
+          console.warn("[auth] getClaims failed:", error.message);
+        }
+        signedIn = Boolean(data?.claims?.sub);
+      }
+    } catch (error) {
+      const name = error instanceof Error ? error.name : "";
+      const timedOut = name === "TimeoutError" || name === "AbortError";
+      console.warn(
+        timedOut
+          ? `[auth] Supabase auth timed out after ${AUTH_FETCH_TIMEOUT_MS}ms`
+          : "[auth] Supabase auth failed",
+        error instanceof Error ? error.message : error,
+      );
     }
-    signedIn = Boolean(data?.claims?.sub);
-  } catch (error) {
-    const name = error instanceof Error ? error.name : "";
-    const timedOut = name === "TimeoutError" || name === "AbortError";
-    console.warn(
-      timedOut
-        ? `[auth] Supabase auth timed out after ${AUTH_FETCH_TIMEOUT_MS}ms`
-        : "[auth] Supabase auth failed",
-      error instanceof Error ? error.message : error,
-    );
   }
+
+  const stripStaleSession = (response: NextResponse) => {
+    if (authTimedOut) {
+      clearSupabaseAuthCookies(request, response);
+    }
+    return response;
+  };
 
   const isProtected =
     pathname.startsWith("/dashboard") || pathname.startsWith("/api");
 
   if (!signedIn && isProtected) {
     if (pathname.startsWith("/api")) {
-      return applySession(
-        NextResponse.json({ error: "Unauthorized" }, { status: 401 }),
-        supabaseResponse,
+      return stripStaleSession(
+        applySession(
+          NextResponse.json({ error: "Unauthorized" }, { status: 401 }),
+          supabaseResponse,
+        ),
       );
     }
     const url = request.nextUrl.clone();
     url.pathname = "/login";
     url.searchParams.set("next", pathname);
-    return applySession(NextResponse.redirect(url), supabaseResponse);
+    return stripStaleSession(
+      applySession(NextResponse.redirect(url), supabaseResponse),
+    );
   }
 
   if (signedIn && (pathname === "/login" || pathname === "/")) {
@@ -107,8 +170,10 @@ export async function updateSession(request: NextRequest) {
   if (!signedIn && pathname === "/") {
     const url = request.nextUrl.clone();
     url.pathname = "/login";
-    return applySession(NextResponse.redirect(url), supabaseResponse);
+    return stripStaleSession(
+      applySession(NextResponse.redirect(url), supabaseResponse),
+    );
   }
 
-  return supabaseResponse;
+  return stripStaleSession(supabaseResponse);
 }
